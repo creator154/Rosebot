@@ -1,1 +1,2 @@
-python-telegram-bot[job-queue]==21.10
+python-telegram-bot[job-queue]>=21.10,<23
+psycopg[binary]>=3.2,<4
