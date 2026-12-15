@@ -647,11 +647,38 @@ async def warn(update, context):
         if not row:
             raise RuntimeError("Warning row was not created.")
 
-        await reply(
-            update,
-            f"⚠️ Warning issued to {html.escape(user.first_name)}.\\n"
-            f"Total warnings: {row['count']}"
-        )
+        count = int(row["count"])
+
+        if count >= 3:
+            try:
+                await context.bot.ban_chat_member(
+                    chat_id=update.effective_chat.id,
+                    user_id=user.id
+                )
+                await reply(
+                    update,
+                    f"🚫 {html.escape(user.first_name)} has reached 3 warnings and has been permanently banned."
+                )
+            except TelegramError as exc:
+                log.exception("Automatic permanent ban failed")
+                await reply(
+                    update,
+                    f"⚠️ Warning {count}/3 saved, but automatic ban failed. "
+                    f"Please check that the bot is an admin with ban-user permission. ({html.escape(str(exc))})"
+                )
+        elif count == 3:
+            await reply(
+                update,
+                f"⚠️ Warning issued to {html.escape(user.first_name)}.\n"
+                f"Total warnings: {count}/3\n"
+                "This user has reached the permanent-ban limit."
+            )
+        else:
+            await reply(
+                update,
+                f"⚠️ Warning issued to {html.escape(user.first_name)}.\n"
+                f"Total warnings: {count}/3"
+            )
     except Exception:
         log.exception("Warning command failed")
         await reply(update, "Warning save nahi ho payi. Logs check karo.")
