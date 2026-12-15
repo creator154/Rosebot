@@ -1136,17 +1136,56 @@ async def welcome_new_members(update, context):
 async def protect_links_and_filters(update, context):
     if not is_group(update):
         return
-    msg, user = update.effective_message, update.effective_user
+
+    msg = update.effective_message
+    user = update.effective_user
     if not msg or not user or user.is_bot:
         return
-    try:
-        member = await context.bot.get_chat_member(update.effective_chat.id, user.id)
-        if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-            return
-    except TelegramError:
-        pass
 
-    # This is a manual restriction list; Telegram Bot API does not expose member bios.
+    # Combine message text and caption. Telegram may also identify links
+    # through entities (including hidden text links).
+    content = msg.text or msg.caption or ""
+    entities = list(msg.entities or []) + list(msg.caption_entities or [])
+    entity_types = {
+        str(getattr(entity, "type", "")).lower()
+        for entity in entities
+    }
+    has_link_entity = any(
+        item.endswith("url") or item.endswith("text_link")
+        for item in entity_types
+    )
+
+    # Telegram invite links such as https://t.me/+HASH are covered too.
+    url_pattern = re.compile(
+        r"""(?ix)
+        (?:
+            https?://
+            |
+            www\.
+            |
+            (?:t|telegram)\.me/
+            |
+            telegram\.dog/
+        )
+        """
+    )
+    contains_url = bool(url_pattern.search(content)) or has_link_entity
+
+    # Keep admins exempt from automatic URL deletion and member restrictions.
+    try:
+        member = await context.bot.get_chat_member(
+            update.effective_chat.id, user.id
+        )
+        if member.status in (
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        ):
+            return
+    except TelegramError as exc:
+        log.warning("Could not check sender status for %s: %s", user.id, exc)
+
+    # Bio-link restriction is manually assigned because the Bot API does not
+    # provide a reliable way to read another member's Telegram bio.
     if get_setting(update.effective_chat.id, "biolink", 0):
         with db() as con:
             restricted = con.execute(
@@ -1157,29 +1196,29 @@ async def protect_links_and_filters(update, context):
             await log_and_delete_restricted(update, context, msg, user)
             return
 
-    content = msg.text or msg.caption or ""
-    entities = (msg.entities or []) + (msg.caption_entities or [])
-    has_link_entity = any(
-        getattr(entity, "type", None) in ("url", "text_link")
-        for entity in entities
-    )
-    if get_setting(update.effective_chat.id, "antilink", 0):
-        if has_link_entity or re.search(
-            r"(https?://|www\.|t\.me/|telegram\.me/)", content, re.I
-        ):
-            try:
-                await msg.delete()
-            except TelegramError as exc:
-                log.warning("Could not delete URL message: %s", exc)
-            return
+    if get_setting(update.effective_chat.id, "antilink", 0) and contains_url:
+        try:
+            await msg.delete()
+            log.info(
+                "Deleted URL message chat=%s user=%s message=%s",
+                update.effective_chat.id, user.id, msg.message_id
+            )
+        except TelegramError as exc:
+            log.warning(
+                "Could not delete URL message chat=%s user=%s message=%s: %s",
+                update.effective_chat.id, user.id, msg.message_id, exc
+            )
+        return
 
     if not msg.text:
         return
+
     with db() as con:
         rows = con.execute(
             "SELECT keyword,response FROM filters WHERE chat_id=?",
             (update.effective_chat.id,)
         ).fetchall()
+
     lowered = msg.text.lower()
     for row in rows:
         if row["keyword"] in lowered:
@@ -1229,7 +1268,10 @@ def main():
         (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER), welcome_new_members
     ))
     app.add_handler(MessageHandler(
-        (filters.TEXT | filters.CAPTION) & ~filters.COMMAND & ~filters.Regex(r"^!"),
+        filters.ChatType.GROUPS
+        & (filters.TEXT | filters.CAPTION)
+        & ~filters.COMMAND
+        & ~filters.Regex(r"^!"),
         protect_links_and_filters
     ))
     app.add_handler(CallbackQueryHandler(callbacks, pattern="^show_help$"))
