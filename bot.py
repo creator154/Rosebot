@@ -83,6 +83,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS warnings_v2 (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))",
             "CREATE TABLE IF NOT EXISTS filters (chat_id BIGINT NOT NULL, keyword TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(chat_id,keyword))",
             "CREATE TABLE IF NOT EXISTS notes (chat_id BIGINT NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(chat_id,name))",
+            "CREATE TABLE IF NOT EXISTS restricted_users (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))",
         ]
         with db() as con:
             for statement in statements:
@@ -115,18 +116,31 @@ def init_db():
                 chat_id INTEGER NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL,
                 PRIMARY KEY(chat_id,name)
             );
+            CREATE TABLE IF NOT EXISTS restricted_users (
+                chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat_id,user_id)
+            );
             """)
 
 
     # Migrate existing databases without deleting group settings.
     if DATABASE_URL:
         with db() as con:
+            con.execute("ALTER TABLE restricted_users ADD COLUMN IF NOT EXISTS notified INTEGER NOT NULL DEFAULT 0")
+        with db() as con:
             con.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS join_hider INTEGER NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS biolink INTEGER NOT NULL DEFAULT 0")
     else:
         with db() as con:
+            restricted_columns = [row[1] for row in con.execute("PRAGMA table_info(restricted_users)").fetchall()]
+            if "notified" not in restricted_columns:
+                con.execute("ALTER TABLE restricted_users ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
             columns = [row[1] for row in con.execute("PRAGMA table_info(group_settings)").fetchall()]
             if "join_hider" not in columns:
                 con.execute("ALTER TABLE group_settings ADD COLUMN join_hider INTEGER NOT NULL DEFAULT 0")
+            if "biolink" not in columns:
+                con.execute("ALTER TABLE group_settings ADD COLUMN biolink INTEGER NOT NULL DEFAULT 0")
 
 
 def ensure_group(chat_id):
@@ -140,7 +154,7 @@ def ensure_group(chat_id):
 def get_setting(chat_id, key, default=None):
     allowed = {
         "paused", "can_send_messages", "can_send_media", "can_send_polls",
-        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "rules"
+        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "biolink", "rules"
     }
     if key not in allowed:
         raise ValueError("Invalid setting")
@@ -155,7 +169,7 @@ def get_setting(chat_id, key, default=None):
 def set_setting(chat_id, key, value):
     allowed = {
         "paused", "can_send_messages", "can_send_media", "can_send_polls",
-        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "rules"
+        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "biolink", "rules"
     }
     if key not in allowed:
         raise ValueError("Invalid setting")
@@ -331,8 +345,10 @@ HELP_TEXT = """🤖 GROUP MANAGEMENT BOT — HELP
 /resume — Resume auto schedule
 
 🔒 GROUP CONTROL
-/lock — Lock group
-/unlock — Unlock group
+/lock — Lock the whole group
+/unlock — Unlock the whole group
+/lock url — Block member links
+/unlock url — Allow member links
 /purge — Delete replied message and newer messages
 /del — Delete replied message
 
@@ -357,11 +373,12 @@ HELP_TEXT = """🤖 GROUP MANAGEMENT BOT — HELP
 ⚙️ GROUP SETTINGS
 /settings — View settings
 /set messages|media|polls|links on|off
-/antilink on|off
 /rules — View rules
 /setrules TEXT — Set rules
 /welcome on|off
 /joinhider on|off — Auto-delete join and leave notifications
+/biolink on|off — Enable/disable manual member restrictions
+Reply /biolink restrict|allow — Restrict/allow a member
 
 📝 FILTERS & NOTES
 /filter keyword | response
@@ -494,6 +511,11 @@ async def resume(update, context):
 async def lock_group(update, context):
     if not is_group(update) or not await is_admin(update, context, True):
         return
+    if context.args:
+        if len(context.args) == 1 and context.args[0].lower() == "url":
+            set_setting(update.effective_chat.id, "antilink", 1)
+            return await reply(update, "🔒 URL links are now blocked.")
+        return await reply(update, "Usage: /lock or /lock url")
     await apply_group_state(context, update.effective_chat.id, False)
     await reply(update, "Group locked.")
 
@@ -501,6 +523,11 @@ async def lock_group(update, context):
 async def unlock_group(update, context):
     if not is_group(update) or not await is_admin(update, context, True):
         return
+    if context.args:
+        if len(context.args) == 1 and context.args[0].lower() == "url":
+            set_setting(update.effective_chat.id, "antilink", 0)
+            return await reply(update, "🔓 URL links are now allowed.")
+        return await reply(update, "Usage: /unlock or /unlock url")
     await apply_group_state(context, update.effective_chat.id, True)
     await reply(update, "Group unlocked.")
 
@@ -826,9 +853,10 @@ async def settings(update, context):
         f"Media: {'ON' if get_setting(cid, 'can_send_media', 1) else 'OFF'}",
         f"Polls: {'ON' if get_setting(cid, 'can_send_polls', 1) else 'OFF'}",
         f"Link previews: {'ON' if get_setting(cid, 'can_add_web_page_previews', 1) else 'OFF'}",
-        f"Anti-link: {'ON' if get_setting(cid, 'antilink', 0) else 'OFF'}",
+        f"URL lock: {'ON' if get_setting(cid, 'antilink', 0) else 'OFF'}",
         f"Welcome: {'ON' if get_setting(cid, 'welcome', 1) else 'OFF'}",
-        f"Join hider: {'ON' if get_setting(cid, 'join_hider', 0) else 'OFF'}"
+        f"Join hider: {'ON' if get_setting(cid, 'join_hider', 0) else 'OFF'}",
+        f"Bio-link restriction: {'ON' if get_setting(cid, 'biolink', 0) else 'OFF'}"
     ]
     await reply(update, "\n".join(lines))
 
@@ -853,10 +881,10 @@ async def antilink(update, context):
     if not is_group(update) or not await is_admin(update, context):
         return
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        return await reply(update, "Usage: /antilink on|off")
+        return await reply(update, "Use /lock url to block links or /unlock url to allow them.")
     enabled = context.args[0].lower() == "on"
     set_setting(update.effective_chat.id, "antilink", int(enabled))
-    await reply(update, f"Anti-link {'enabled' if enabled else 'disabled'}.")
+    await reply(update, f"URL links {'blocked' if enabled else 'allowed'}.")
 
 
 async def welcome_toggle(update, context):
@@ -877,6 +905,97 @@ async def join_hider_toggle(update, context):
     enabled = context.args[0].lower() == "on"
     set_setting(update.effective_chat.id, "join_hider", int(enabled))
     await reply(update, f"Join hider {'enabled' if enabled else 'disabled'}.")
+
+
+async def biolink_command(update, context):
+    if not is_group(update) or not await is_admin(update, context, True):
+        return
+    if not context.args or context.args[0].lower() not in ("on", "off", "restrict", "allow"):
+        return await reply(
+            update,
+            "Usage: /biolink on|off\nReply to a member: /biolink restrict or /biolink allow"
+        )
+    action = context.args[0].lower()
+    if action in ("on", "off"):
+        set_setting(update.effective_chat.id, "biolink", int(action == "on"))
+        return await reply(
+            update,
+            "Bio-link restriction feature enabled. Use /biolink restrict on a member to apply it."
+            if action == "on" else "Bio-link restriction feature disabled."
+        )
+    msg = update.effective_message
+    if not msg.reply_to_message or not msg.reply_to_message.from_user:
+        return await reply(update, "Member ke message par reply karke /biolink restrict ya /biolink allow bhejo.")
+    user = msg.reply_to_message.from_user
+    if user.is_bot:
+        return await reply(update, "Bots ko restrict nahi kar sakte.")
+    try:
+        member = await context.bot.get_chat_member(update.effective_chat.id, user.id)
+        if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            return await reply(update, "Group admins exempt hain.")
+    except TelegramError:
+        return await reply(update, "Member verify nahi ho paya.")
+    with db() as con:
+        if action == "restrict":
+            con.execute(
+                "INSERT INTO restricted_users(chat_id,user_id,notified) VALUES(?,?,0) "
+                "ON CONFLICT(chat_id,user_id) DO UPDATE SET notified=0",
+                (update.effective_chat.id, user.id)
+            )
+        else:
+            con.execute(
+                "DELETE FROM restricted_users WHERE chat_id=? AND user_id=?",
+                (update.effective_chat.id, user.id)
+            )
+    if action == "restrict":
+        dm_ok = await send_biolink_notice(context, update.effective_chat, user)
+        if dm_ok:
+            with db() as con:
+                con.execute(
+                    "UPDATE restricted_users SET notified=1 WHERE chat_id=? AND user_id=?",
+                    (update.effective_chat.id, user.id)
+                )
+        note = "Restriction applied; DM sent." if dm_ok else "Restriction applied, but DM could not be sent. Ask the member to start the bot using /start."
+    else:
+        note = "restriction removed."
+    await reply(update, f"{html.escape(user.first_name)}: {note}")
+
+
+async def send_biolink_notice(context, group, user):
+    group_name = html.escape(group.title or "this group")
+    text = (
+        "⚠️ <b>Group Message Restricted</b>\n\n"
+        f"You cannot send messages in <b>{group_name}</b> because an admin has restricted your account due to a link in your Telegram bio.\n\n"
+        "Please remove the link from your bio and contact a group admin to verify it and restore your messaging access.\n\n"
+        "— Group Management Bot"
+    )
+    try:
+        await context.bot.send_message(chat_id=user.id, text=text, parse_mode=ParseMode.HTML)
+        return True
+    except TelegramError as exc:
+        log.info("Could not DM restricted user %s: %s", user.id, exc)
+        return False
+
+
+async def log_and_delete_restricted(update, context, msg, user):
+    # Notify the member once, then delete each attempted new message.
+    with db() as con:
+        row = con.execute(
+            "SELECT notified FROM restricted_users WHERE chat_id=? AND user_id=?",
+            (update.effective_chat.id, user.id)
+        ).fetchone()
+    if row and not row["notified"]:
+        sent = await send_biolink_notice(context, update.effective_chat, user)
+        if sent:
+            with db() as con:
+                con.execute(
+                    "UPDATE restricted_users SET notified=1 WHERE chat_id=? AND user_id=?",
+                    (update.effective_chat.id, user.id)
+                )
+    try:
+        await msg.delete()
+    except TelegramError as exc:
+        log.warning("Could not delete restricted member message: %s", exc)
 
 
 async def setrules(update, context):
@@ -1018,7 +1137,7 @@ async def protect_links_and_filters(update, context):
     if not is_group(update):
         return
     msg, user = update.effective_message, update.effective_user
-    if not msg or not user or user.is_bot or not msg.text:
+    if not msg or not user or user.is_bot:
         return
     try:
         member = await context.bot.get_chat_member(update.effective_chat.id, user.id)
@@ -1026,13 +1145,36 @@ async def protect_links_and_filters(update, context):
             return
     except TelegramError:
         pass
+
+    # This is a manual restriction list; Telegram Bot API does not expose member bios.
+    if get_setting(update.effective_chat.id, "biolink", 0):
+        with db() as con:
+            restricted = con.execute(
+                "SELECT 1 FROM restricted_users WHERE chat_id=? AND user_id=?",
+                (update.effective_chat.id, user.id)
+            ).fetchone()
+        if restricted:
+            await log_and_delete_restricted(update, context, msg, user)
+            return
+
+    content = msg.text or msg.caption or ""
+    entities = (msg.entities or []) + (msg.caption_entities or [])
+    has_link_entity = any(
+        getattr(entity, "type", None) in ("url", "text_link")
+        for entity in entities
+    )
     if get_setting(update.effective_chat.id, "antilink", 0):
-        if re.search(r"(https?://|www\.|t\.me/|telegram\.me/)", msg.text, re.I):
+        if has_link_entity or re.search(
+            r"(https?://|www\.|t\.me/|telegram\.me/)", content, re.I
+        ):
             try:
                 await msg.delete()
-            except TelegramError:
-                pass
+            except TelegramError as exc:
+                log.warning("Could not delete URL message: %s", exc)
             return
+
+    if not msg.text:
+        return
     with db() as con:
         rows = con.execute(
             "SELECT keyword,response FROM filters WHERE chat_id=?",
@@ -1057,9 +1199,9 @@ def main():
         "kick": kick, "warn": warn, "warnings": warnings, "resetwarns": resetwarns,
         "pin": pin, "unpin": unpin, "promote": promote, "demote": demote,
         "admins": admins, "id": get_id,
-        "settings": settings, "set": set_permission, "antilink": antilink,
+        "settings": settings, "set": set_permission,
         "rules": rules, "setrules": setrules, "welcome": welcome_toggle,
-        "joinhider": join_hider_toggle,
+        "joinhider": join_hider_toggle, "biolink": biolink_command,
         "filter": add_filter, "stopfilter": stop_filter, "filters": list_filters,
         "save": save_note, "get": get_note, "notes": list_notes
     }
@@ -1087,7 +1229,7 @@ def main():
         (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER), welcome_new_members
     ))
     app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"^!"),
+        (filters.TEXT | filters.CAPTION) & ~filters.COMMAND & ~filters.Regex(r"^!"),
         protect_links_and_filters
     ))
     app.add_handler(CallbackQueryHandler(callbacks, pattern="^show_help$"))
