@@ -80,7 +80,7 @@ def init_db():
         statements = [
             "CREATE TABLE IF NOT EXISTS schedules (id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS group_settings (chat_id BIGINT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, can_send_messages INTEGER NOT NULL DEFAULT 1, can_send_media INTEGER NOT NULL DEFAULT 1, can_send_polls INTEGER NOT NULL DEFAULT 1, can_add_web_page_previews INTEGER NOT NULL DEFAULT 1, antilink INTEGER NOT NULL DEFAULT 0, welcome INTEGER NOT NULL DEFAULT 1, rules TEXT NOT NULL DEFAULT '')",
-            "CREATE TABLE IF NOT EXISTS warnings (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))",
+            "CREATE TABLE IF NOT EXISTS warnings_v2 (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))",
             "CREATE TABLE IF NOT EXISTS filters (chat_id BIGINT NOT NULL, keyword TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(chat_id,keyword))",
             "CREATE TABLE IF NOT EXISTS notes (chat_id BIGINT NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(chat_id,name))",
         ]
@@ -103,7 +103,7 @@ def init_db():
                 antilink INTEGER NOT NULL DEFAULT 0, welcome INTEGER NOT NULL DEFAULT 1,
                 rules TEXT NOT NULL DEFAULT ''
             );
-            CREATE TABLE IF NOT EXISTS warnings (
+            CREATE TABLE IF NOT EXISTS warnings_v2 (
                 chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
                 count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id)
             );
@@ -625,28 +625,36 @@ async def warn(update, context):
         return
     if user.is_bot:
         return await reply(update, "Bots ko warning nahi de sakte.")
+
     try:
         member = await context.bot.get_chat_member(update.effective_chat.id, user.id)
         if member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
             return await reply(update, "Admins ko warning nahi de sakte.")
+
         with db() as con:
             con.execute(
-                """INSERT INTO warnings(chat_id,user_id,count) VALUES(?,?,1)
-                ON CONFLICT(chat_id,user_id) DO UPDATE SET count=count+1""",
+                """INSERT INTO warnings_v2 (chat_id, user_id, count)
+                   VALUES (?, ?, 1)
+                   ON CONFLICT(chat_id, user_id)
+                   DO UPDATE SET count = warnings_v2.count + 1""",
                 (update.effective_chat.id, user.id)
             )
             row = con.execute(
-                "SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
+                "SELECT count FROM warnings_v2 WHERE chat_id=? AND user_id=?",
                 (update.effective_chat.id, user.id)
             ).fetchone()
+
+        if not row:
+            raise RuntimeError("Warning row was not created.")
+
         await reply(
             update,
-            f"⚠️ Warning issued to {html.escape(user.first_name)}.\n"
+            f"⚠️ Warning issued to {html.escape(user.first_name)}.\\n"
             f"Total warnings: {row['count']}"
         )
     except Exception:
         log.exception("Warning command failed")
-        await reply(update, "Warning save nahi ho payi. Database error.")
+        await reply(update, "Warning save nahi ho payi. Logs check karo.")
 
 
 async def warnings(update, context):
@@ -655,12 +663,17 @@ async def warnings(update, context):
     user = await target_user(update, context)
     if not user:
         return
-    with db() as con:
-        row = con.execute(
-            "SELECT count FROM warnings WHERE chat_id=? AND user_id=?",
-            (update.effective_chat.id, user.id)
-        ).fetchone()
-    await reply(update, f"⚠️ {html.escape(user.first_name)} has {row['count'] if row else 0} warning(s).")
+    try:
+        with db() as con:
+            row = con.execute(
+                "SELECT count FROM warnings_v2 WHERE chat_id=? AND user_id=?",
+                (update.effective_chat.id, user.id)
+            ).fetchone()
+        count = row["count"] if row else 0
+        await reply(update, f"⚠️ {html.escape(user.first_name)} has {count} warning(s).")
+    except Exception:
+        log.exception("Warnings lookup failed")
+        await reply(update, "Warnings load nahi ho payi. Logs check karo.")
 
 
 async def resetwarns(update, context):
@@ -669,12 +682,16 @@ async def resetwarns(update, context):
     user = await target_user(update, context)
     if not user:
         return
-    with db() as con:
-        con.execute(
-            "DELETE FROM warnings WHERE chat_id=? AND user_id=?",
-            (update.effective_chat.id, user.id)
-        )
-    await reply(update, f"Warnings reset for {html.escape(user.first_name)}.")
+    try:
+        with db() as con:
+            con.execute(
+                "DELETE FROM warnings_v2 WHERE chat_id=? AND user_id=?",
+                (update.effective_chat.id, user.id)
+            )
+        await reply(update, f"Warnings reset for {html.escape(user.first_name)}.")
+    except Exception:
+        log.exception("Warning reset failed")
+        await reply(update, "Warnings reset nahi ho payi. Logs check karo.")
 
 
 async def pin(update, context):
