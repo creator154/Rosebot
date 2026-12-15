@@ -79,7 +79,7 @@ def init_db():
     if DATABASE_URL:
         statements = [
             "CREATE TABLE IF NOT EXISTS schedules (id BIGSERIAL PRIMARY KEY, chat_id BIGINT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS group_settings (chat_id BIGINT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, can_send_messages INTEGER NOT NULL DEFAULT 1, can_send_media INTEGER NOT NULL DEFAULT 1, can_send_polls INTEGER NOT NULL DEFAULT 1, can_add_web_page_previews INTEGER NOT NULL DEFAULT 1, antilink INTEGER NOT NULL DEFAULT 0, welcome INTEGER NOT NULL DEFAULT 1, rules TEXT NOT NULL DEFAULT '')",
+            "CREATE TABLE IF NOT EXISTS group_settings (chat_id BIGINT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, can_send_messages INTEGER NOT NULL DEFAULT 1, can_send_media INTEGER NOT NULL DEFAULT 1, can_send_polls INTEGER NOT NULL DEFAULT 1, can_add_web_page_previews INTEGER NOT NULL DEFAULT 1, antilink INTEGER NOT NULL DEFAULT 0, welcome INTEGER NOT NULL DEFAULT 1, join_hider INTEGER NOT NULL DEFAULT 0, rules TEXT NOT NULL DEFAULT '')",
             "CREATE TABLE IF NOT EXISTS warnings_v2 (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))",
             "CREATE TABLE IF NOT EXISTS filters (chat_id BIGINT NOT NULL, keyword TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(chat_id,keyword))",
             "CREATE TABLE IF NOT EXISTS notes (chat_id BIGINT NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(chat_id,name))",
@@ -101,7 +101,7 @@ def init_db():
                 can_send_polls INTEGER NOT NULL DEFAULT 1,
                 can_add_web_page_previews INTEGER NOT NULL DEFAULT 1,
                 antilink INTEGER NOT NULL DEFAULT 0, welcome INTEGER NOT NULL DEFAULT 1,
-                rules TEXT NOT NULL DEFAULT ''
+                join_hider INTEGER NOT NULL DEFAULT 0, rules TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS warnings_v2 (
                 chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
@@ -118,6 +118,17 @@ def init_db():
             """)
 
 
+    # Migrate existing databases without deleting group settings.
+    if DATABASE_URL:
+        with db() as con:
+            con.execute("ALTER TABLE group_settings ADD COLUMN IF NOT EXISTS join_hider INTEGER NOT NULL DEFAULT 0")
+    else:
+        with db() as con:
+            columns = [row[1] for row in con.execute("PRAGMA table_info(group_settings)").fetchall()]
+            if "join_hider" not in columns:
+                con.execute("ALTER TABLE group_settings ADD COLUMN join_hider INTEGER NOT NULL DEFAULT 0")
+
+
 def ensure_group(chat_id):
     with db() as con:
         con.execute(
@@ -129,7 +140,7 @@ def ensure_group(chat_id):
 def get_setting(chat_id, key, default=None):
     allowed = {
         "paused", "can_send_messages", "can_send_media", "can_send_polls",
-        "can_add_web_page_previews", "antilink", "welcome", "rules"
+        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "rules"
     }
     if key not in allowed:
         raise ValueError("Invalid setting")
@@ -144,7 +155,7 @@ def get_setting(chat_id, key, default=None):
 def set_setting(chat_id, key, value):
     allowed = {
         "paused", "can_send_messages", "can_send_media", "can_send_polls",
-        "can_add_web_page_previews", "antilink", "welcome", "rules"
+        "can_add_web_page_previews", "antilink", "welcome", "join_hider", "rules"
     }
     if key not in allowed:
         raise ValueError("Invalid setting")
@@ -350,6 +361,7 @@ HELP_TEXT = """🤖 GROUP MANAGEMENT BOT — HELP
 /rules — View rules
 /setrules TEXT — Set rules
 /welcome on|off
+/joinhider on|off — Auto-delete join and leave notifications
 
 📝 FILTERS & NOTES
 /filter keyword | response
@@ -657,7 +669,8 @@ async def warn(update, context):
                 )
                 await reply(
                     update,
-                    f"🚫 {html.escape(user.first_name)} has reached 3 warnings and has been permanently banned."
+                    f"🚫 {html.escape(user.first_name)} received the 3rd warning "
+                    "and has been permanently banned."
                 )
             except TelegramError as exc:
                 log.exception("Automatic permanent ban failed")
@@ -666,13 +679,6 @@ async def warn(update, context):
                     f"⚠️ Warning {count}/3 saved, but automatic ban failed. "
                     f"Please check that the bot is an admin with ban-user permission. ({html.escape(str(exc))})"
                 )
-        elif count == 3:
-            await reply(
-                update,
-                f"⚠️ Warning issued to {html.escape(user.first_name)}.\n"
-                f"Total warnings: {count}/3\n"
-                "This user has reached the permanent-ban limit."
-            )
         else:
             await reply(
                 update,
@@ -821,7 +827,8 @@ async def settings(update, context):
         f"Polls: {'ON' if get_setting(cid, 'can_send_polls', 1) else 'OFF'}",
         f"Link previews: {'ON' if get_setting(cid, 'can_add_web_page_previews', 1) else 'OFF'}",
         f"Anti-link: {'ON' if get_setting(cid, 'antilink', 0) else 'OFF'}",
-        f"Welcome: {'ON' if get_setting(cid, 'welcome', 1) else 'OFF'}"
+        f"Welcome: {'ON' if get_setting(cid, 'welcome', 1) else 'OFF'}",
+        f"Join hider: {'ON' if get_setting(cid, 'join_hider', 0) else 'OFF'}"
     ]
     await reply(update, "\n".join(lines))
 
@@ -860,6 +867,16 @@ async def welcome_toggle(update, context):
     enabled = context.args[0].lower() == "on"
     set_setting(update.effective_chat.id, "welcome", int(enabled))
     await reply(update, f"Welcome messages {'enabled' if enabled else 'disabled'}.")
+
+
+async def join_hider_toggle(update, context):
+    if not is_group(update) or not await is_admin(update, context):
+        return
+    if not context.args or context.args[0].lower() not in ("on", "off"):
+        return await reply(update, "Usage: /joinhider on|off")
+    enabled = context.args[0].lower() == "on"
+    set_setting(update.effective_chat.id, "join_hider", int(enabled))
+    await reply(update, f"Join hider {'enabled' if enabled else 'disabled'}.")
 
 
 async def setrules(update, context):
@@ -970,13 +987,30 @@ async def list_notes(update, context):
 async def welcome_new_members(update, context):
     if not update.effective_chat or not is_group(update):
         return
+    msg = update.effective_message
+    if not msg:
+        return
+
+    new_members = list(msg.new_chat_members or [])
+
+    # Delete Telegram's automatic join/leave service notification when enabled.
+    if get_setting(update.effective_chat.id, "join_hider", 0):
+        try:
+            await msg.delete()
+        except TelegramError as exc:
+            log.warning("Could not delete join/leave service message: %s", exc)
+
+    # Send the separate welcome message independently, even if the service
+    # notification above was deleted.
     if not get_setting(update.effective_chat.id, "welcome", 1):
         return
-    for member in update.effective_message.new_chat_members or []:
+    for member in new_members:
         if member.id != context.bot.id:
             first = html.escape(member.first_name or "there")
-            await update.effective_message.reply_text(
-                f"Welcome to the group, {first}.", parse_mode=ParseMode.HTML
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=f"Welcome to the group, {first}.",
+                parse_mode=ParseMode.HTML,
             )
 
 
@@ -1025,6 +1059,7 @@ def main():
         "admins": admins, "id": get_id,
         "settings": settings, "set": set_permission, "antilink": antilink,
         "rules": rules, "setrules": setrules, "welcome": welcome_toggle,
+        "joinhider": join_hider_toggle,
         "filter": add_filter, "stopfilter": stop_filter, "filters": list_filters,
         "save": save_note, "get": get_note, "notes": list_notes
     }
@@ -1049,7 +1084,7 @@ def main():
         filters.Regex(r"^![A-Za-z0-9_]+(?:@\w+)?(?:\s|$)"), bang_dispatch
     ))
     app.add_handler(MessageHandler(
-        filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_members
+        (filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER), welcome_new_members
     ))
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"^!"),
